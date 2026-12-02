@@ -217,6 +217,7 @@
       <span>Save songs you like to another playlist before overwriting a slot.</span>
       <button id="logout">Disconnect</button>
     </div>
+    <div class="foot" style="opacity:.5;font-size:12px"><span>Build 2026-12-02b</span></div>
   </section>
 </main>
 
@@ -316,6 +317,7 @@ async function seedSimilar(seedArtist) {
     } catch (e) { lastErr = e; return []; }
   };
   let name = seedArtist;
+  const names = [seedArtist];
   let list = await tryGet(seedArtist);
   if (!list.length) list = await tryGet(seedArtist, { autocorrect: 0 });
   if (!list.length) {
@@ -324,10 +326,11 @@ async function seedSimilar(seedArtist) {
       const d = await lastfm("artist.search", { artist: seedArtist, limit: 5 });
       const hits = asList(d?.results?.artistmatches?.artist).map(a => a.name).filter(Boolean);
       const alt = hits.find(h => norm(h) === norm(seedArtist) && h !== seedArtist) || hits.find(h => norm(h) !== norm(seedArtist));
+      for (const h of hits.slice(0, 3)) if (!names.includes(h)) names.push(h);
       if (alt) { const l = await tryGet(alt); if (l.length) { list = l; name = alt; } }
     } catch (e) { lastErr = e; }
   }
-  return { list, name, err: list.length ? null : lastErr };
+  return { list, name, names, err: list.length ? null : lastErr };
 }
 
 async function buildCandidates(seedType, seedName, seedArtist) {
@@ -336,11 +339,20 @@ async function buildCandidates(seedType, seedName, seedArtist) {
   used.add(norm(sim.name));
   const ring1 = sim.list.filter(a => !used.has(norm(a)));
   const expandFrom = ring1.length ? [...sample(ring1.slice(0, 15), 3), ...sample(ring1.slice(15), 4)] : [];
-  const [ring2Lists, tags, trackPool] = await Promise.all([
+  let [ring2Lists, tags, trackPool] = await Promise.all([
     pool(expandFrom, 6, a => similarArtists(a, 30)),
     topTags(sim.name).then(t => t.length || sim.name === seedArtist ? t : topTags(seedArtist)),
     seedType === "track" ? similarTracks(seedArtist, seedName, 50) : Promise.resolve([]),
   ]);
+  // Artist-level data missing (e.g. Last.fm renamed/merged the artist): go through their songs instead
+  if (!ring1.length && !trackPool.length) {
+    for (const n of sim.names) {
+      const tops = (await artistTopTracks(n)).slice(0, 4);
+      const lists = await pool(tops, 4, t => similarTracks(n, t, 30));
+      trackPool = lists.flat().filter(([a]) => !used.has(norm(a)));
+      if (trackPool.length) break;
+    }
+  }
   const ring1Keys = new Set(ring1.map(norm));
   const ring2 = [], seen2 = new Set();
   for (const lst of ring2Lists) for (const a of lst) {
@@ -364,12 +376,13 @@ async function buildCandidates(seedType, seedName, seedArtist) {
     return out;
   };
   const buckets = [];
-  if (trackPool.length) buckets.push(take(trackPool.slice(0, 30), 6, true));
+  if (trackPool.length) buckets.push(take(trackPool.slice(0, 60), ring1.length ? 6 : 30, true));
   buckets.push(take(ring1, trackPool.length ? 13 : 16));
   buckets.push(take(ring2, 20));
   buckets.push(take(tagPool, 9));
   const out = [];
   while (buckets.some(b => b.length)) for (const b of buckets) if (b.length) out.push(b.shift());
+  out.tried = sim.names; out.err = sim.err;
   if (!out.length && sim.err && !/could not be found/i.test(sim.err.message)) {
     throw new ApiError(503, sim.err.status === 400 ? sim.err.message
       : `Last.fm isn't responding properly right now (${sim.err.message}). Give it a minute and try again.`);
@@ -452,7 +465,8 @@ async function buildRadio(seed, onProgress) {
   cacheLoad();
   onProgress?.("Wandering through similar music…");
   const cands = await buildCandidates(seed.type, seedName, seedArtist);
-  if (!cands.length) throw new ApiError(404, `Last.fm doesn't know enough about "${seedArtist}" to build a radio. Try another seed.`);
+  if (!cands.length) throw new ApiError(404, `Last.fm doesn't know enough about "${seedArtist}" to build a radio. Try another seed.`
+    + ` (Tried: ${(cands.tried || [seedArtist]).join(", ")}${cands.err ? "; Last.fm said: " + cands.err.message : ""})`);
 
   // 1. pick up to 2 song titles per artist (anywhere in their top 15)
   onProgress?.("Picking songs…");
