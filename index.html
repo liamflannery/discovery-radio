@@ -240,17 +240,21 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function lastfm(method, params = {}, key = S.get("lfm")) {
   const u = new URL("https://ws.audioscrobbler.com/2.0/");
   Object.entries({ method, api_key: key, format: "json", autocorrect: 1, ...params }).forEach(([k, v]) => u.searchParams.set(k, v));
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const r = await fetch(u);
       const j = await r.json().catch(() => ({}));
-      if (j.error) throw new ApiError(400, "Last.fm: " + (j.message || j.error));
+      if (j.error) {
+        // 8 = backend failed, 11 = offline, 16 = temporarily unavailable, 29 = rate limited: worth retrying
+        const transient = [8, 11, 16, 29].includes(+j.error);
+        throw new ApiError(transient ? 503 : 400, "Last.fm: " + (j.message || j.error));
+      }
       if (!r.ok) throw new ApiError(r.status, "Last.fm error " + r.status);
       return j;
     } catch (e) {
       if (e instanceof ApiError && e.status === 400) throw e;
-      if (attempt === 2) throw e;
-      await sleep(400 * (attempt + 1));
+      if (attempt === 3) throw e;
+      await sleep(600 * (attempt + 1));
     }
   }
 }
@@ -301,13 +305,40 @@ async function pool(items, n, fn, stop = () => false) {
   return out;
 }
 
+// Similar artists for the seed, with fallbacks. Unlike similarArtists() this doesn't hide errors,
+// so a Last.fm outage isn't reported as "doesn't know this artist".
+async function seedSimilar(seedArtist) {
+  let lastErr = null;
+  const tryGet = async (artist, extra = {}) => {
+    try {
+      const d = await lastfm("artist.getSimilar", { artist, limit: 60, ...extra });
+      return asList(d?.similarartists?.artist).map(a => a.name).filter(Boolean);
+    } catch (e) { lastErr = e; return []; }
+  };
+  let name = seedArtist;
+  let list = await tryGet(seedArtist);
+  if (!list.length) list = await tryGet(seedArtist, { autocorrect: 0 });
+  if (!list.length) {
+    // Spotify and Last.fm sometimes spell an artist differently: ask Last.fm what it calls them
+    try {
+      const d = await lastfm("artist.search", { artist: seedArtist, limit: 5 });
+      const hits = asList(d?.results?.artistmatches?.artist).map(a => a.name).filter(Boolean);
+      const alt = hits.find(h => norm(h) === norm(seedArtist) && h !== seedArtist) || hits.find(h => norm(h) !== norm(seedArtist));
+      if (alt) { const l = await tryGet(alt); if (l.length) { list = l; name = alt; } }
+    } catch (e) { lastErr = e; }
+  }
+  return { list, name, err: list.length ? null : lastErr };
+}
+
 async function buildCandidates(seedType, seedName, seedArtist) {
   const used = new Set([norm(seedArtist)]);
-  const ring1 = (await similarArtists(seedArtist, 60)).filter(a => !used.has(norm(a)));
+  const sim = await seedSimilar(seedArtist);
+  used.add(norm(sim.name));
+  const ring1 = sim.list.filter(a => !used.has(norm(a)));
   const expandFrom = ring1.length ? [...sample(ring1.slice(0, 15), 3), ...sample(ring1.slice(15), 4)] : [];
   const [ring2Lists, tags, trackPool] = await Promise.all([
     pool(expandFrom, 6, a => similarArtists(a, 30)),
-    topTags(seedArtist),
+    topTags(sim.name).then(t => t.length || sim.name === seedArtist ? t : topTags(seedArtist)),
     seedType === "track" ? similarTracks(seedArtist, seedName, 50) : Promise.resolve([]),
   ]);
   const ring1Keys = new Set(ring1.map(norm));
@@ -339,6 +370,10 @@ async function buildCandidates(seedType, seedName, seedArtist) {
   buckets.push(take(tagPool, 9));
   const out = [];
   while (buckets.some(b => b.length)) for (const b of buckets) if (b.length) out.push(b.shift());
+  if (!out.length && sim.err && !/could not be found/i.test(sim.err.message)) {
+    throw new ApiError(503, sim.err.status === 400 ? sim.err.message
+      : `Last.fm isn't responding properly right now (${sim.err.message}). Give it a minute and try again.`);
+  }
   return out;
 }
 
