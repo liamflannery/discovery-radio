@@ -217,7 +217,7 @@
       <span>Save songs you like to another playlist before overwriting a slot.</span>
       <button id="logout">Disconnect</button>
     </div>
-    <div class="foot" style="opacity:.5;font-size:12px"><span>Build 2026-12-02b</span></div>
+    <div class="foot" style="opacity:.5;font-size:12px"><span>Build 2026-12-02c</span></div>
   </section>
 </main>
 
@@ -306,87 +306,139 @@ async function pool(items, n, fn, stop = () => false) {
   return out;
 }
 
-// Similar artists for the seed, with fallbacks. Unlike similarArtists() this doesn't hide errors,
-// so a Last.fm outage isn't reported as "doesn't know this artist".
-async function seedSimilar(seedArtist) {
-  let lastErr = null;
-  const tryGet = async (artist, extra = {}) => {
+// ======================================================== ListenBrainz / MusicBrainz similarity
+// Last.fm put artist.getSimilar / track.getSimilar behind Pro (Dec 2026), so similarity comes from
+// ListenBrainz's LB Radio data. MusicBrainz turns names into the IDs ListenBrainz needs.
+async function getJSON(url, tries = 3) {
+  for (let attempt = 0; attempt < tries; attempt++) {
     try {
-      const d = await lastfm("artist.getSimilar", { artist, limit: 60, ...extra });
-      return asList(d?.similarartists?.artist).map(a => a.name).filter(Boolean);
-    } catch (e) { lastErr = e; return []; }
-  };
-  let name = seedArtist;
-  const names = [seedArtist];
-  let list = await tryGet(seedArtist);
-  if (!list.length) list = await tryGet(seedArtist, { autocorrect: 0 });
-  if (!list.length) {
-    // Spotify and Last.fm sometimes spell an artist differently: ask Last.fm what it calls them
-    try {
-      const d = await lastfm("artist.search", { artist: seedArtist, limit: 5 });
-      const hits = asList(d?.results?.artistmatches?.artist).map(a => a.name).filter(Boolean);
-      const alt = hits.find(h => norm(h) === norm(seedArtist) && h !== seedArtist) || hits.find(h => norm(h) !== norm(seedArtist));
-      for (const h of hits.slice(0, 3)) if (!names.includes(h)) names.push(h);
-      if (alt) { const l = await tryGet(alt); if (l.length) { list = l; name = alt; } }
-    } catch (e) { lastErr = e; }
+      const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 12000);
+      const r = await fetch(url, { signal: ctl.signal, headers: { Accept: "application/json" } });
+      clearTimeout(timer);
+      if (r.status === 429 || r.status === 503) {
+        const wait = +(r.headers.get("X-RateLimit-Reset-In") || r.headers.get("Retry-After") || 1);
+        await sleep(Math.min(wait, 5) * 1000 + 200); continue;
+      }
+      if (!r.ok) throw new ApiError(r.status, `${new URL(url).host} error ${r.status}`);
+      return await r.json();
+    } catch (e) {
+      if (attempt === tries - 1) throw e;
+      await sleep(700 * (attempt + 1));
+    }
   }
-  return { list, name, names, err: list.length ? null : lastErr };
+  throw new ApiError(429, "ListenBrainz/MusicBrainz is rate limiting us. Try again in a minute.");
+}
+const mbQuote = s => '"' + String(s).replace(/(["\\])/g, "\\$1") + '"';
+let mbLast = 0;
+async function mbSearch(entity, query) {
+  const wait = mbLast + 1100 - Date.now(); if (wait > 0) await sleep(wait);  // MusicBrainz: 1 request/second
+  mbLast = Date.now();
+  return getJSON(`https://musicbrainz.org/ws/2/${entity}?fmt=json&limit=25&query=${encodeURIComponent(query)}`);
+}
+// Seed artist name (+ optional song title) → MusicBrainz artist ID
+async function artistMbid(name, trackName) {
+  const cache = S.get("mbids", {}), key = norm(name);
+  if (cache[key]) return cache[key];
+  const nameMatches = n => norm(n) === key;
+  let id = null;
+  const d = await mbSearch("artist", `artist:${mbQuote(name)} OR alias:${mbQuote(name)}`);
+  const arts = d?.artists || [];
+  const exact = arts.filter(a => nameMatches(a.name) || nameMatches(a["sort-name"]) || (a.aliases || []).some(x => nameMatches(x.name)));
+  id = (exact[0] || (arts[0]?.score >= 95 ? arts[0] : null))?.id || null;
+  if (!id && trackName) {
+    // odd Spotify spellings (e.g. spaced-out letters): find the song, then match its artist loosely
+    const r = await mbSearch("recording", `recording:${mbQuote(cleanTitle(trackName))}`);
+    for (const rec of r?.recordings || []) {
+      const ac = (rec["artist-credit"] || []).find(c => nameMatches(c.name) || nameMatches(c.artist?.name));
+      if (ac) { id = ac.artist.id; break; }
+    }
+  }
+  if (id) { cache[key] = id; S.set("mbids", cache); }
+  return id;
+}
+// LB Radio: similar artists for an artist MBID → [{ name, mbid }], most similar first
+async function lbSimilar(mbid, mode = "medium", max = 50) {
+  const d = await getJSON(`https://api.listenbrainz.org/1/lb-radio/artist/${mbid}?mode=${mode}&max_similar_artists=${max}&max_recordings_per_artist=1&pop_begin=0&pop_end=100`);
+  const rows = (Array.isArray(d) ? d : Object.values(d || {})).flat().filter(x => x && typeof x === "object");
+  const out = [], seen = new Set([mbid]);
+  for (const r of rows) {
+    const id = r.similar_artist_mbid, name = r.similar_artist_name;
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id); out.push({ name, mbid: id });
+  }
+  return out;
+}
+async function lbTopTracks(mbid) {
+  const d = await getJSON(`https://api.listenbrainz.org/1/popularity/top-recordings-for-artist/${mbid}`, 4);
+  const seen = new Set(), out = [];
+  for (const r of asList(d)) {
+    const t = r?.recording_name, k = titleKey(t);
+    if (t && k && !seen.has(k)) { seen.add(k); out.push(t); }
+  }
+  return out;
+}
+async function topTracksFor(artist, mbid) {
+  if (mbid) { const t = await safe(lbTopTracks(mbid), []); if (t.length) return t; }
+  return artistTopTracks(artist);  // Last.fm fallback (artists from tags have no MBID)
 }
 
 async function buildCandidates(seedType, seedName, seedArtist) {
   const used = new Set([norm(seedArtist)]);
-  const sim = await seedSimilar(seedArtist);
-  used.add(norm(sim.name));
-  const ring1 = sim.list.filter(a => !used.has(norm(a)));
-  const expandFrom = ring1.length ? [...sample(ring1.slice(0, 15), 3), ...sample(ring1.slice(15), 4)] : [];
-  let [ring2Lists, tags, trackPool] = await Promise.all([
-    pool(expandFrom, 6, a => similarArtists(a, 30)),
-    topTags(sim.name).then(t => t.length || sim.name === seedArtist ? t : topTags(seedArtist)),
-    seedType === "track" ? similarTracks(seedArtist, seedName, 50) : Promise.resolve([]),
-  ]);
-  // Artist-level data missing (e.g. Last.fm renamed/merged the artist): go through their songs instead
-  if (!ring1.length && !trackPool.length) {
-    for (const n of sim.names) {
-      const tops = (await artistTopTracks(n)).slice(0, 4);
-      const lists = await pool(tops, 4, t => similarTracks(n, t, 30));
-      trackPool = lists.flat().filter(([a]) => !used.has(norm(a)));
-      if (trackPool.length) break;
+  let seedId;
+  try { seedId = await artistMbid(seedArtist, seedType === "track" ? seedName : null); }
+  catch (e) { throw new ApiError(503, `Couldn't reach MusicBrainz to look up "${seedArtist}" (${e.message}). Try again in a minute.`); }
+  if (!seedId) throw new ApiError(404, `Couldn't find "${seedArtist}" on MusicBrainz. Try one of their songs, or another seed.`);
+
+  let ring1Full;
+  try {
+    ring1Full = await lbSimilar(seedId, "medium", 60);
+    if (ring1Full.length < 10) {
+      const easy = await safe(lbSimilar(seedId, "easy", 60), []);
+      const have = new Set(ring1Full.map(a => a.mbid));
+      ring1Full.push(...easy.filter(a => !have.has(a.mbid)));
     }
-  }
-  const ring1Keys = new Set(ring1.map(norm));
+  } catch (e) { throw new ApiError(503, `ListenBrainz isn't responding right now (${e.message}). Try again in a minute.`); }
+
+  const ring1 = ring1Full.filter(a => !used.has(norm(a.name)));
+  const expandFrom = [...sample(ring1.slice(0, 15), 3), ...sample(ring1.slice(15), 3)];
+  const [ring2Lists, tags, trackPool] = await Promise.all([
+    pool(expandFrom, 3, a => safe(lbSimilar(a.mbid, "medium", 30), [])),
+    topTags(seedArtist),
+    seedType === "track" ? similarTracks(seedArtist, seedName, 50) : Promise.resolve([]),  // Last.fm; empty if gated
+  ]);
+  const ring1Keys = new Set(ring1.map(a => norm(a.name)));
   const ring2 = [], seen2 = new Set();
-  for (const lst of ring2Lists) for (const a of lst) {
-    const k = norm(a);
+  for (const lst of ring2Lists) for (const a of lst || []) {
+    const k = norm(a.name);
     if (!ring1Keys.has(k) && !used.has(k) && !seen2.has(k)) { seen2.add(k); ring2.push(a); }
   }
   let tagPool = [];
   if (tags.length) {
     const tag = pick(tags.slice(0, 3));
-    tagPool = (await tagArtists(tag, 1 + rand(4))).filter(a => !ring1Keys.has(norm(a)) && !used.has(norm(a)));
+    tagPool = (await tagArtists(tag, 1 + rand(4))).filter(a => !ring1Keys.has(norm(a)) && !used.has(norm(a))).map(name => ({ name }));
   }
-  const take = (list, n, withTrack = false) => {
+  if (!ring1.length && !ring2.length && !trackPool.length && !tagPool.length) {
+    throw new ApiError(404, `ListenBrainz doesn't have enough listening data on "${seedArtist}" to build a radio yet. Try another seed.`);
+  }
+  // each candidate: [artist, track | null, mbid | null]
+  const take = (list, n, isTrack = false) => {
     const out = [];
     for (const item of shuffle(list)) {
-      const [a, t] = withTrack ? item : [item, null];
-      const k = norm(a);
+      const c = isTrack ? [item[0], item[1], null] : [item.name, null, item.mbid || null];
+      const k = norm(c[0]);
       if (used.has(k)) continue;
-      used.add(k); out.push([a, t]);
+      used.add(k); out.push(c);
       if (out.length >= n) break;
     }
     return out;
   };
   const buckets = [];
-  if (trackPool.length) buckets.push(take(trackPool.slice(0, 60), ring1.length ? 6 : 30, true));
+  if (trackPool.length) buckets.push(take(trackPool.slice(0, 30), 6, true));
   buckets.push(take(ring1, trackPool.length ? 13 : 16));
   buckets.push(take(ring2, 20));
   buckets.push(take(tagPool, 9));
   const out = [];
   while (buckets.some(b => b.length)) for (const b of buckets) if (b.length) out.push(b.shift());
-  out.tried = sim.names; out.err = sim.err;
-  if (!out.length && sim.err && !/could not be found/i.test(sim.err.message)) {
-    throw new ApiError(503, sim.err.status === 400 ? sim.err.message
-      : `Last.fm isn't responding properly right now (${sim.err.message}). Give it a minute and try again.`);
-  }
   return out;
 }
 
@@ -465,14 +517,13 @@ async function buildRadio(seed, onProgress) {
   cacheLoad();
   onProgress?.("Wandering through similar music…");
   const cands = await buildCandidates(seed.type, seedName, seedArtist);
-  if (!cands.length) throw new ApiError(404, `Last.fm doesn't know enough about "${seedArtist}" to build a radio. Try another seed.`
-    + ` (Tried: ${(cands.tried || [seedArtist]).join(", ")}${cands.err ? "; Last.fm said: " + cands.err.message : ""})`);
+  if (!cands.length) throw new ApiError(404, `Not enough similar music found for "${seedArtist}". Try another seed.`);
 
   // 1. pick up to 2 song titles per artist (anywhere in their top 15)
   onProgress?.("Picking songs…");
-  const options = await pool(cands, 6, async ([artist, track]) => {
+  const options = await pool(cands, 4, async ([artist, track, mbid]) => {
     if (track) return [track];
-    return shuffle((await artistTopTracks(artist)).slice(0, 15)).slice(0, 2);
+    return shuffle((await topTracksFor(artist, mbid)).slice(0, 15)).slice(0, 2);
   });
 
   // 2. cache, then one ListenBrainz batch for everything not cached
