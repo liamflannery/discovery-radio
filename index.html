@@ -217,7 +217,7 @@
       <span>Save songs you like to another playlist before overwriting a slot.</span>
       <button id="logout">Disconnect</button>
     </div>
-    <div class="foot" style="opacity:.5;font-size:12px"><span>Build 2026-12-02c</span></div>
+    <div class="foot" style="opacity:.5;font-size:12px"><span>Build 2026-12-03b</span></div>
   </section>
 </main>
 
@@ -322,6 +322,7 @@ async function getJSON(url, tries = 3) {
       if (!r.ok) throw new ApiError(r.status, `${new URL(url).host} error ${r.status}`);
       return await r.json();
     } catch (e) {
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500) throw e;  // auth/not found: don't retry
       if (attempt === tries - 1) throw e;
       await sleep(700 * (attempt + 1));
     }
@@ -356,9 +357,36 @@ async function artistMbid(name, trackName) {
   if (id) { cache[key] = id; S.set("mbids", cache); }
   return id;
 }
-// LB Radio: similar artists for an artist MBID → [{ name, mbid }], most similar first
-async function lbSimilar(mbid, mode = "medium", max = 50) {
-  const d = await getJSON(`https://api.listenbrainz.org/1/lb-radio/artist/${mbid}?mode=${mode}&max_similar_artists=${max}&max_recordings_per_artist=1&pop_begin=0&pop_end=100`);
+// Similar artists from ListenBrainz's session data. Raw scores favour whoever is most popular overall
+// (Drake tops everyone's list), so divide by sqrt(listen count) to surface artists specifically tied to this one.
+const LB_ALGOS = [
+  "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30",
+  "session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30",
+];
+async function lbPopularity(mbids) {
+  const r = await fetch("https://api.listenbrainz.org/1/popularity/artist", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ artist_mbids: mbids }),
+  });
+  if (!r.ok) throw new ApiError(r.status, "ListenBrainz popularity error " + r.status);
+  return new Map(asList(await r.json()).map(x => [x.artist_mbid, x.total_listen_count || 0]));
+}
+// → [{ name, mbid }], most specifically-similar first
+async function lbSimilar(mbid) {
+  let rows = [];
+  for (const algo of LB_ALGOS) {
+    const d = await safe(getJSON(`https://labs.api.listenbrainz.org/similar-artists/json?artist_mbids=${mbid}&algorithm=${algo}`), null);
+    rows = asList(d).flatMap(x => Array.isArray(x?.data) ? x.data : [x]).filter(x => x?.artist_mbid && x.name && x.artist_mbid !== mbid);
+    if (rows.length) break;
+  }
+  if (!rows.length) return lbRadioSimilar(mbid);
+  const pop = await safe(lbPopularity(rows.map(r => r.artist_mbid)), new Map());
+  return rows
+    .map(r => ({ name: r.name, mbid: r.artist_mbid, v: (r.score || 1) / Math.sqrt(Math.max(pop.get(r.artist_mbid) || 0, 1000)) }))
+    .sort((a, b) => b.v - a.v);
+}
+// Fallback: LB Radio's artist endpoint (unranked, but a stable API)
+async function lbRadioSimilar(mbid) {
+  const d = await getJSON(`https://api.listenbrainz.org/1/lb-radio/artist/${mbid}?mode=easy&max_similar_artists=50&max_recordings_per_artist=1&pop_begin=0&pop_end=100`);
   const rows = (Array.isArray(d) ? d : Object.values(d || {})).flat().filter(x => x && typeof x === "object");
   const out = [], seen = new Set([mbid]);
   for (const r of rows) {
@@ -368,19 +396,8 @@ async function lbSimilar(mbid, mode = "medium", max = 50) {
   }
   return out;
 }
-async function lbTopTracks(mbid) {
-  const d = await getJSON(`https://api.listenbrainz.org/1/popularity/top-recordings-for-artist/${mbid}`, 4);
-  const seen = new Set(), out = [];
-  for (const r of asList(d)) {
-    const t = r?.recording_name, k = titleKey(t);
-    if (t && k && !seen.has(k)) { seen.add(k); out.push(t); }
-  }
-  return out;
-}
-async function topTracksFor(artist, mbid) {
-  if (mbid) { const t = await safe(lbTopTracks(mbid), []); if (t.length) return t; }
-  return artistTopTracks(artist);  // Last.fm fallback (artists from tags have no MBID)
-}
+// Songs per artist: Last.fm's top tracks (still free). ListenBrainz's equivalent now needs an account token.
+async function topTracksFor(artist) { return artistTopTracks(artist); }
 
 async function buildCandidates(seedType, seedName, seedArtist) {
   const used = new Set([norm(seedArtist)]);
@@ -390,20 +407,12 @@ async function buildCandidates(seedType, seedName, seedArtist) {
   if (!seedId) throw new ApiError(404, `Couldn't find "${seedArtist}" on MusicBrainz. Try one of their songs, or another seed.`);
 
   let ring1Full;
-  try {
-    ring1Full = await lbSimilar(seedId, "medium", 60);
-    if (ring1Full.length < 10) {
-      const easy = await safe(lbSimilar(seedId, "easy", 60), []);
-      const have = new Set(ring1Full.map(a => a.mbid));
-      ring1Full.push(...easy.filter(a => !have.has(a.mbid)));
-    }
-  } catch (e) { throw new ApiError(503, `ListenBrainz isn't responding right now (${e.message}). Try again in a minute.`); }
+  try { ring1Full = await lbSimilar(seedId); } catch (e) { throw new ApiError(503, `ListenBrainz isn't responding right now (${e.message}). Try again in a minute.`); }
 
-  const ring1 = ring1Full.filter(a => !used.has(norm(a.name)));
-  const expandFrom = [...sample(ring1.slice(0, 15), 3), ...sample(ring1.slice(15), 3)];
-  const [ring2Lists, tags, trackPool] = await Promise.all([
-    pool(expandFrom, 3, a => safe(lbSimilar(a.mbid, "medium", 30), [])),
-    topTags(seedArtist),
+  const ring1 = ring1Full.filter(a => !used.has(norm(a.name))).slice(0, 40);  // closest 40 only
+  const expandFrom = [...sample(ring1.slice(0, 12), 3), ...sample(ring1.slice(12), 3)];
+  const [ring2Lists, trackPool] = await Promise.all([
+    pool(expandFrom, 3, async a => (await safe(lbSimilar(a.mbid), [])).slice(0, 15)),
     seedType === "track" ? similarTracks(seedArtist, seedName, 50) : Promise.resolve([]),  // Last.fm; empty if gated
   ]);
   const ring1Keys = new Set(ring1.map(a => norm(a.name)));
@@ -412,12 +421,8 @@ async function buildCandidates(seedType, seedName, seedArtist) {
     const k = norm(a.name);
     if (!ring1Keys.has(k) && !used.has(k) && !seen2.has(k)) { seen2.add(k); ring2.push(a); }
   }
-  let tagPool = [];
-  if (tags.length) {
-    const tag = pick(tags.slice(0, 3));
-    tagPool = (await tagArtists(tag, 1 + rand(4))).filter(a => !ring1Keys.has(norm(a)) && !used.has(norm(a))).map(name => ({ name }));
-  }
-  if (!ring1.length && !ring2.length && !trackPool.length && !tagPool.length) {
+  // (Last.fm tag charts dropped: they're dominated by mainstream artists and made radios generic)
+  if (!ring1.length && !ring2.length && !trackPool.length) {
     throw new ApiError(404, `ListenBrainz doesn't have enough listening data on "${seedArtist}" to build a radio yet. Try another seed.`);
   }
   // each candidate: [artist, track | null, mbid | null]
@@ -434,9 +439,8 @@ async function buildCandidates(seedType, seedName, seedArtist) {
   };
   const buckets = [];
   if (trackPool.length) buckets.push(take(trackPool.slice(0, 30), 6, true));
-  buckets.push(take(ring1, trackPool.length ? 13 : 16));
-  buckets.push(take(ring2, 20));
-  buckets.push(take(tagPool, 9));
+  buckets.push(take(ring1, trackPool.length ? 16 : 20));
+  buckets.push(take(ring2, 22));
   const out = [];
   while (buckets.some(b => b.length)) for (const b of buckets) if (b.length) out.push(b.shift());
   return out;
@@ -523,7 +527,7 @@ async function buildRadio(seed, onProgress) {
   onProgress?.("Picking songs…");
   const options = await pool(cands, 4, async ([artist, track, mbid]) => {
     if (track) return [track];
-    return shuffle((await topTracksFor(artist, mbid)).slice(0, 15)).slice(0, 2);
+    return shuffle((await topTracksFor(artist)).slice(0, 15)).slice(0, 2);
   });
 
   // 2. cache, then one ListenBrainz batch for everything not cached
