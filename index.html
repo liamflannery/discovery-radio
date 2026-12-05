@@ -224,7 +224,7 @@
       <span>Save songs you like to another playlist before overwriting a slot.</span>
       <button id="logout">Disconnect</button>
     </div>
-    <div class="foot" style="opacity:.5;font-size:12px"><span>Build 2026-12-03c</span></div>
+    <div class="foot" style="opacity:.5;font-size:12px"><span>Build 2026-12-05a</span></div>
   </section>
 </main>
 
@@ -462,6 +462,40 @@ async function spotifyFromMbid(recs) {
   }
   return out;
 }
+// ======================================================== Deezer fallback
+// For small artists ListenBrainz has no "listened alongside" data. Deezer's related artists cover them well.
+// Deezer sends no CORS headers, so use its JSONP mode.
+let dzLast = 0;
+async function deezer(path) {
+  const wait = dzLast + 120 - Date.now(); if (wait > 0) await sleep(wait);  // stay under ~50 requests / 5s
+  dzLast = Date.now();
+  const d = await new Promise((resolve, reject) => {
+    const cb = "dz" + Math.random().toString(36).slice(2), el = document.createElement("script");
+    const done = () => { delete window[cb]; el.remove(); clearTimeout(t); };
+    const t = setTimeout(() => { done(); reject(new ApiError(504, "Deezer timed out")); }, 10000);
+    window[cb] = data => { done(); resolve(data); };
+    el.onerror = () => { done(); reject(new ApiError(503, "Deezer unreachable")); };
+    el.src = `https://api.deezer.com${path}${path.includes("?") ? "&" : "?"}output=jsonp&callback=${cb}`;
+    document.head.appendChild(el);
+  });
+  if (d?.error) throw new ApiError(d.error.code === 4 ? 429 : 400, "Deezer: " + (d.error.message || d.error.type));
+  return d;
+}
+async function dzArtistId(name) {
+  const d = await deezer(`/search/artist?q=${encodeURIComponent(name)}&limit=10`);
+  const hits = asList(d?.data);
+  return (hits.find(a => norm(a.name) === norm(name)) || null)?.id || null;
+}
+const dzRelated = async id => asList((await deezer(`/artist/${id}/related?limit=40`))?.data).map(a => ({ name: a.name, dz: a.id }));
+async function dzTopTitles(id) {
+  const seen = new Set(), out = [];
+  for (const t of asList((await deezer(`/artist/${id}/top?limit=15`))?.data)) {
+    const k = titleKey(t?.title);
+    if (t?.title && k && !seen.has(k)) { seen.add(k); out.push(t.title); }
+  }
+  return out;
+}
+
 // Weighted shuffle: focused (wander 0) strongly favours top-ranked items, wandering (1) is near-uniform.
 function rankedShuffle(list, wander) {
   const a = 1.6 * (1 - wander) + 0.1;
@@ -478,23 +512,34 @@ async function buildCandidates(seedType, seedName, seedArtist, wander = 0.5) {
     if (hit) { seedRec = hit.rec; seedId = hit.artistId; }
   }
   if (!seedId) {
-    try { seedId = await artistMbid(seedArtist, seedType === "track" ? seedName : null); }
-    catch (e) { throw new ApiError(503, `Couldn't reach MusicBrainz to look up "${seedArtist}" (${e.message}). Try again in a minute.`); }
+    seedId = await safe(artistMbid(seedArtist, seedType === "track" ? seedName : null), null);  // none → Deezer only
   }
-  if (!seedId) throw new ApiError(404, `Couldn't find "${seedArtist}" on MusicBrainz. Try one of their songs, or another seed.`);
 
   let ring1Full, trackFull;
   try {
     [ring1Full, trackFull] = await Promise.all([
-      lbSimilar(seedId, expo),
+      seedId ? lbSimilar(seedId, expo) : Promise.resolve([]),
       seedRec ? lbSimilarRecordings(seedRec, expo) : Promise.resolve([]),
     ]);
   } catch (e) { throw new ApiError(503, `ListenBrainz isn't responding right now (${e.message}). Try again in a minute.`); }
 
-  const ring1 = ring1Full.filter(a => !used.has(norm(a.name))).slice(0, Math.round(20 + 40 * wander));
+  let ring1 = ring1Full.filter(a => !used.has(norm(a.name))).slice(0, Math.round(20 + 40 * wander));
+  let ring2Seed = [];
+  if (ring1.length < 12) {
+    // too little ListenBrainz data (small artist): top up from Deezer
+    const dzId = await safe(dzArtistId(seedArtist), null);
+    if (dzId) {
+      const have = new Set(ring1.map(a => norm(a.name)));
+      const rel = (await safe(dzRelated(dzId), [])).filter(a => !used.has(norm(a.name)) && !have.has(norm(a.name)));
+      ring1 = [...ring1, ...rel];
+      ring2Seed = rankedShuffle(rel, wander).slice(0, 5);
+    }
+  }
   const trackPool = trackFull.filter(t => !used.has(norm(t.artist))).slice(0, Math.round(25 + 40 * wander));
-  const expandFrom = rankedShuffle(ring1, wander).slice(0, 6);
-  const ring2Lists = await pool(expandFrom, 3, async a => (await safe(lbSimilar(a.mbid, expo), [])).slice(0, 15));
+  const expandFrom = ring2Seed.length ? ring2Seed : rankedShuffle(ring1.filter(a => a.mbid), wander).slice(0, 6);
+  const ring2Lists = await pool(expandFrom, 3, async a => a.dz
+    ? (await safe(dzRelated(a.dz), [])).slice(0, 15)
+    : (await safe(lbSimilar(a.mbid, expo), [])).slice(0, 15));
   const ring1Keys = new Set(ring1.map(a => norm(a.name)));
   const ring2 = [], seen2 = new Set();
   for (const lst of ring2Lists) for (const a of lst || []) {
@@ -502,7 +547,7 @@ async function buildCandidates(seedType, seedName, seedArtist, wander = 0.5) {
     if (!ring1Keys.has(k) && !used.has(k) && !seen2.has(k)) { seen2.add(k); ring2.push(a); }
   }
   if (!ring1.length && !ring2.length && !trackPool.length) {
-    throw new ApiError(404, `ListenBrainz doesn't have enough listening data on "${seedArtist}" to build a radio yet. Try another seed.`);
+    throw new ApiError(404, `Neither ListenBrainz nor Deezer knows enough about "${seedArtist}" to build a radio yet. Try another seed.`);
   }
   const take = (list, n, toCand) => {
     const out = [];
@@ -519,9 +564,9 @@ async function buildCandidates(seedType, seedName, seedArtist, wander = 0.5) {
   const nRing1 = Math.round((trackPool.length ? 14 : 26) - 8 * wander);
   const buckets = [
     take(trackPool, nTracks, t => ({ artist: t.artist, title: t.title, rec: t.rec, mbid: t.mbid })),
-    take(ring1, nRing1, a => ({ artist: a.name, mbid: a.mbid })),
+    take(ring1, nRing1, a => ({ artist: a.name, mbid: a.mbid, dz: a.dz })),
   ];
-  buckets.push(take(ring2, TOTAL - buckets[0].length - buckets[1].length, a => ({ artist: a.name, mbid: a.mbid })));
+  buckets.push(take(ring2, TOTAL - buckets[0].length - buckets[1].length, a => ({ artist: a.name, mbid: a.mbid, dz: a.dz })));
   const out = [];
   while (buckets.some(b => b.length)) for (const b of buckets) if (b.length) out.push(b.shift());
   return out;
@@ -609,6 +654,7 @@ async function buildRadio(seed, onProgress) {
   onProgress?.("Picking songs…");
   const picks = await pool(raw, 4, async c => {
     if (c.title) return [{ title: c.title, rec: c.rec }];
+    if (c.dz) return shuffle((await safe(dzTopTitles(c.dz), [])).slice(0, 12)).slice(0, 2).map(title => ({ title }));
     if (!c.mbid) return [];
     const recs = await safe(lbArtistSongs(c.mbid), []);
     return shuffle(recs.slice(0, 15)).slice(0, 2).map(rec => ({ rec }));
